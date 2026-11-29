@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+data/hf/
+data/lora/
+data/*.jsonl
+!data/train_pairs.jsonl
+!data/val_pairs.jsonl
+*.log
+.pytest_cache/
