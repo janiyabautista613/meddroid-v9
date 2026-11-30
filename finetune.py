@@ -67,11 +67,24 @@ def format_example(tok, prompt, response):
     return text
 
 
-def resolve_path(local, kaggle_subpath):
-    """Prefer the Kaggle input path when running on Kaggle, else local."""
-    kaggle = os.path.join("/kaggle/input", kaggle_subpath)
-    if os.path.exists(kaggle):
-        return kaggle
+KAGGLE_DATA_MOUNTS = (
+    # Competition datasets mount under /kaggle/input/competitions/<slug>/.
+    # The older /kaggle/input/<slug>-data/ mount is kept as a fallback.
+    "competitions/meddroid-v9-hackathon",
+    "meddroid-v9-hackathon-data",
+)
+
+
+def resolve_path(local, kaggle_filename):
+    """Prefer the Kaggle input copy when running on Kaggle, else local.
+
+    kaggle_filename is the file name relative to the dataset mount root.
+    Tries the competitions mount first, then the legacy mount.
+    """
+    for mount in KAGGLE_DATA_MOUNTS:
+        kaggle = os.path.join("/kaggle/input", mount, kaggle_filename)
+        if os.path.exists(kaggle):
+            return kaggle
     return local
 
 
@@ -96,7 +109,7 @@ def main():
 
     pairs_path = args.pairs or resolve_path(
         "data/train_pairs.jsonl",
-        "meddroid-v9-hackathon-data/train_pairs.jsonl")
+        "train_pairs.jsonl")
     pairs = load_pairs(pairs_path, args.limit)
     print(f"training pairs: {len(pairs)}")
     if not pairs:
@@ -110,17 +123,30 @@ def main():
         max_seq_length=args.max_seq_len,
         load_in_4bit=True,
     )
-    model = FastModel.get_peft_model(
-        model,
-        r=LORA_R,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                        "gate_proj", "up_proj", "down_proj"],
-        lora_alpha=LORA_ALPHA,
-        lora_dropout=LORA_DROPOUT,
-        bias="none",
-        use_gradient_checkpointing="unsloth",
-        random_state=3407,
-    )
+    # The v9 adapter is ALREADY loaded by from_pretrained (Unsloth loads it
+    # via PeftModel.from_pretrained(..., is_trainable=True), so its weights
+    # are trainable). Calling get_peft_model again would stack a second LoRA
+    # on top of it, and Unsloth refuses ("You already added LoRA adapters
+    # to your model!"). So train the loaded adapter directly; only create a
+    # fresh LoRA when the loaded model has no adapter (e.g. bare base model).
+    # (peft_config is the duck-type check Unsloth itself uses: Unsloth patches
+    # the PeftModel class in place, so an isinstance check is unreliable.)
+    if hasattr(model, "peft_config"):
+        cfg = model.peft_config["default"]
+        print(f"continuing loaded LoRA adapter: r={cfg.r} "
+              f"alpha={cfg.lora_alpha} target_modules={cfg.target_modules}")
+    else:
+        model = FastModel.get_peft_model(
+            model,
+            r=LORA_R,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                            "gate_proj", "up_proj", "down_proj"],
+            lora_alpha=LORA_ALPHA,
+            lora_dropout=LORA_DROPOUT,
+            bias="none",
+            use_gradient_checkpointing="unsloth",
+            random_state=3407,
+        )
 
     # ---- dataset: full text, with prompt masked at train time ------------
     from datasets import Dataset
@@ -176,7 +202,7 @@ def main():
 
         val_path = args.val_parquet or resolve_path(
             "data/hf/data/val-00000-of-00001.parquet",
-            "meddroid-v9-hackathon-data/val.parquet")
+            "val.parquet")
         val = pq.read_table(
             val_path,
             columns=["case_prompt", "diagnostic_reasoning", "final_diagnosis"],
