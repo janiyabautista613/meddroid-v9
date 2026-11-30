@@ -111,6 +111,9 @@ def main():
                   f"problems={r['problems'][:2]}")
     out_path = args.out or os.path.join(
         os.path.dirname(args.adapter.rstrip("/")) or ".", "eval_results.json")
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(out_path, "w") as f:
         json.dump({"summary": summary, "results": results}, f, indent=2)
     print(f"wrote {out_path}")

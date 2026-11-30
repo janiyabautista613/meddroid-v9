@@ -248,6 +248,9 @@ def main():
         print(f"format-invalid: {len(bad)}/{len(results)}")
         for r in bad[:5]:
             print("  case", r["id"], "problems:", r["problems"][:3])
+        # V9 crashed here: args.out does not exist yet on a fresh run
+        # (it is only created below, before saving the adapter).
+        os.makedirs(args.out, exist_ok=True)
         with open(os.path.join(args.out, "eval_after_train.json"), "w") as f:
             json.dump({"summary": summary, "results": results}, f, indent=2)
 
