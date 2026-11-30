@@ -19,10 +19,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 BASE_MODEL = "unsloth/medgemma-4b-it-unsloth-bnb-4bit"
 
+KAGGLE_DATA_MOUNTS = (
+    # Competition datasets mount under /kaggle/input/competitions/<slug>/.
+    # The older /kaggle/input/<slug>-data/ mount is kept as a fallback.
+    "competitions/meddroid-v9-hackathon",
+    "meddroid-v9-hackathon-data",
+)
 
-def resolve_path(local, kaggle_subpath):
-    kaggle = os.path.join("/kaggle/input", kaggle_subpath)
-    return kaggle if os.path.exists(kaggle) else local
+
+def resolve_path(local, kaggle_filename):
+    """Prefer the Kaggle input copy when running on Kaggle, else local.
+
+    kaggle_filename is the file name relative to the dataset mount root.
+    Tries the competitions mount first, then the legacy mount.
+    """
+    for mount in KAGGLE_DATA_MOUNTS:
+        kaggle = os.path.join("/kaggle/input", mount, kaggle_filename)
+        if os.path.exists(kaggle):
+            return kaggle
+    return local
 
 
 def main():
@@ -45,7 +60,7 @@ def main():
 
     val_path = args.val_parquet or resolve_path(
         "data/hf/data/val-00000-of-00001.parquet",
-        "meddroid-v9-hackathon-data/val.parquet")
+        "val.parquet")
     val = pq.read_table(
         val_path,
         columns=["case_prompt", "diagnostic_reasoning", "final_diagnosis"],
