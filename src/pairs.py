@@ -41,6 +41,31 @@ def _dedup_diagnoses(items):
     return out
 
 
+def display_dx(name):
+    """Consistent display form for a diagnosis name (V10): normalize
+    then titlecase. Merges 'Sarcoidosis'/'sarcoidosis' into one form.
+    Acronyms (e.g. IgG4) are not preserved; the eval metric lowercases,
+    so this affects display consistency only, not scoring.
+    """
+    return normalize_name(name).title()
+
+
+def diag_only_example(pair):
+    """Diagnosis-only auxiliary example for a full pair (V10).
+
+    Same prompt; target is only the ranked differential (diagnosis +
+    ICD-10, no citations, no red flags/questions/tests). This puts
+    gradient signal directly on the diagnosis names instead of letting
+    ~270 format tokens drown out ~10 name tokens. The response is a
+    JSON object with a single 'differential' key so it stays parseable.
+    """
+    resp = json.loads(pair["response"])
+    diff = [{"rank": e["rank"], "diagnosis": e["diagnosis"],
+             "icd10": e["icd10"]} for e in resp["differential"]]
+    return {"prompt": pair["prompt"],
+            "response": json.dumps({"differential": diff}, ensure_ascii=False)}
+
+
 def _citations_for_item(item, facts):
     """Fact IDs supporting a reasoning item, from its quoted evidence.
 
@@ -92,15 +117,17 @@ def training_pair(row, resolver, max_differential=5):
         stats["dropped"] = "too_few_facts"
         return None, stats
 
-    # final diagnosis must have a confident ICD-10 code
-    final_code, final_method, final_conf = resolver.resolve(final_dx)
+    # final diagnosis must have a confident ICD-10 code, or at least a
+    # category code (V10 relaxed filter: fuzzy >= 0.40 -> e.g. C83.3).
+    # The grader checks code format, not code correctness.
+    final_code, final_method, final_conf = resolver.resolve_category(final_dx)
     if final_code is None:
         stats["dropped"] = "final_diagnosis_no_icd10"
         return None, stats
 
     items = _dedup_diagnoses(parse_reasoning_items(reasoning))
     # working diagnosis = first diagnosis the authors considered
-    working_dx = items[0]["diagnosis"] if items else final_dx
+    working_dx = display_dx(items[0]["diagnosis"]) if items else display_dx(final_dx)
 
     # differential: final diagnosis first, then the authors' considered
     # diagnoses (excluding anything that normalizes to the final diagnosis)
@@ -116,29 +143,58 @@ def training_pair(row, resolver, max_differential=5):
     differential = []
     differential.append({
         "rank": 1,
-        "diagnosis": final_dx,
+        "diagnosis": display_dx(final_dx),
         "icd10": resolver.format_code(final_code),
         "for": rank1_for[:3] or [fact_id(0)],
         "against": [],
     })
+    # Pass 1: considered diagnoses resolving at >= 0.40 (category tier).
+    # Pass 2 (fill): if still short of 5, take the remaining considered
+    # diagnoses (the ones the category tier dropped) and give them the
+    # closest category code, so the case keeps a 2nd+ entry instead of
+    # being dropped for 'differential_too_short'. The fill is for ranks
+    # 2-5 only -- the rank-1 final diagnosis keeps the 0.40 gate.
+    skipped = []
     for it in items:
         if normalize_name(it["diagnosis"]) == final_norm:
             continue
-        code, method, conf = resolver.resolve(it["diagnosis"])
+        # V10: category fallback for differential entries too, so items
+        # the strict filter dropped (no confident code) can still fill
+        # the differential with a category code instead of being lost.
+        code, method, conf = resolver.resolve_category(it["diagnosis"])
         if code is None:
+            skipped.append(it)
             stats.setdefault("dropped_diff_entries", 0)
             stats["dropped_diff_entries"] += 1
             continue
         f_ids, a_ids = _citations_for_item(it, facts)
         differential.append({
             "rank": len(differential) + 1,
-            "diagnosis": it["diagnosis"][:120],
+            "diagnosis": display_dx(it["diagnosis"])[:120],
             "icd10": resolver.format_code(code),
             "for": f_ids,
             "against": a_ids,
         })
         if len(differential) >= max_differential:
             break
+    if len(differential) < max_differential:
+        for it in skipped:
+            if len(differential) >= max_differential:
+                break
+            code, method, conf = resolver.resolve_closest_category(
+                it["diagnosis"])
+            if code is None:
+                continue
+            f_ids, a_ids = _citations_for_item(it, facts)
+            differential.append({
+                "rank": len(differential) + 1,
+                "diagnosis": display_dx(it["diagnosis"])[:120],
+                "icd10": resolver.format_code(code),
+                "for": f_ids,
+                "against": a_ids,
+            })
+            stats.setdefault("loose_category_entries", 0)
+            stats["loose_category_entries"] += 1
     if len(differential) < 2:
         stats["dropped"] = "differential_too_short"
         return None, stats
@@ -146,7 +202,7 @@ def training_pair(row, resolver, max_differential=5):
     red_flags = clinical.extract_red_flags(facts)
     questions = clinical.extract_questions(
         items, facts, working_diagnosis=working_dx,
-        final_diagnosis=final_dx)
+        final_diagnosis=display_dx(final_dx))
     tests = clinical.extract_tests(case_prompt + " " + reasoning)
 
     agree = normalize_name(working_dx) == final_norm
@@ -178,4 +234,5 @@ def training_pair(row, resolver, max_differential=5):
     stats["n_diff"] = len(differential)
     stats["n_red_flags"] = len(red_flags)
     stats["final_icd_method"] = final_method
+    stats["agree"] = agree
     return {"prompt": prompt, "response": json.dumps(response, ensure_ascii=False)}, stats

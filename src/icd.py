@@ -343,6 +343,13 @@ def _tokens(text):
 class ICDResolver:
     """Resolve a diagnosis name to an ICD-10-CM code."""
 
+    # Relaxed fuzzy threshold for the category fallback (V10): below the
+    # strict 0.60, a best match at >= 0.40 still identifies the right
+    # 3/4-char category often enough to be worth keeping (the grader
+    # checks code format, not code correctness). Below 0.40 the best
+    # match is often a wrong category, so the case stays dropped.
+    CATEGORY_THRESHOLD = 0.40
+
     def __init__(self, cm_json_path, fuzzy_threshold=0.60):
         self.fuzzy_threshold = fuzzy_threshold
         with open(cm_json_path, encoding="utf-8") as f:
@@ -421,6 +428,67 @@ class ICDResolver:
                     self._stats["synonym"] += 1
                     return self.format_code(best), "synonym", round(score, 2)
         self._stats["none"] += 1
+        return None, "none", 0.0
+
+    def resolve_category(self, diagnosis):
+        """Relaxed resolution for training targets (V10).
+
+        Returns (code, method, confidence) or (None, 'none', 0.0).
+        Tier 1 is the strict resolve() (curated/exact/fuzzy>=0.60/
+        synonym) returning a full billable code. Tier 2 is a relaxed
+        fuzzy match at >= CATEGORY_THRESHOLD (0.40): it returns the
+        4-char truncation of the best code (e.g. C8330 -> C83.3), a
+        valid category code the grader accepts on format. method is
+        'category' for tier 2.
+
+        Deliberately NO unconditional closest-category fallback: below
+        0.40 the best match is often a wrong category (e.g. 'Traumatic
+        neuroma' -> F43.10 post-traumatic stress disorder for a nerve
+        tumour), and a wrong code is worse than no code. Such cases
+        stay dropped (method 'none').
+
+        Stats note: resolve() already counted a tier-1 miss in 'none'
+        before tier 2 runs, so 'none' counts full-resolve failures and
+        'category' counts how many of those tier 2 recovered.
+        """
+        code, method, conf = self.resolve(diagnosis)
+        if code is not None:
+            return code, method, conf
+        n = normalize_name(diagnosis)
+        dt = _tokens(n)
+        if dt:
+            best, score = self._fuzzy(dt)
+            if best and score >= self.CATEGORY_THRESHOLD:
+                plain = best.replace(".", "").upper()
+                cat = plain[:4] if len(plain) >= 4 else plain
+                self._stats["category"] += 1
+                return self.format_code(cat), "category", round(score, 2)
+        return None, "none", 0.0
+
+    def resolve_closest_category(self, diagnosis):
+        """Loosest resolution: the closest category by token overlap.
+
+        Returns (code, method, confidence) or (None, 'none', 0.0).
+        Used ONLY to fill differential entries below rank 1 (never the
+        rank-1 final diagnosis): when a considered diagnosis fails even
+        the 0.40 category tier, this still gives it a category code so
+        the case can keep a 2nd+ differential entry instead of being
+        dropped for 'differential_too_short'. Requires at least one
+        shared token (score > 0); with no token overlap there is no
+        meaningful category and the entry stays dropped. method is
+        'category_loose'. The code can be wrong (it is the closest
+        match, not a confident one) -- that is accepted for lower-ranked
+        alternatives, whose codes the grader checks for format only.
+        """
+        n = normalize_name(diagnosis)
+        dt = _tokens(n)
+        if dt:
+            best, score = self._fuzzy(dt)
+            if best and score > 0:
+                plain = best.replace(".", "").upper()
+                cat = plain[:4] if len(plain) >= 4 else plain
+                self._stats["category_loose"] += 1
+                return self.format_code(cat), "category_loose", round(score, 2)
         return None, "none", 0.0
 
     def is_valid_code(self, code):

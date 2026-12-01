@@ -34,11 +34,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 BASE_MODEL = "unsloth/medgemma-4b-it-unsloth-bnb-4bit"
 ADAPTER = "CryptoGod97/meddroid-v9-lora"
 MAX_SEQ_LEN = 2048
-LORA_R = 8
-LORA_ALPHA = 16
+LORA_R = 16
+LORA_ALPHA = 32
 LORA_DROPOUT = 0.05
 LR = 2e-5
-EPOCHS = 2
+EPOCHS = 3
 BATCH = 4
 GRAD_ACCUM = 4
 
